@@ -15,7 +15,7 @@ and an alert whenever something changes for your centre and course.
 
 ## For the owner - add a friend in 1 minute
 
-1. Ask your friend for: **region, centre (the "Pou" name on the ICAI page) and course**.
+1. Ask your friend for: **region, centre (the "Pou" name on the ICAI page), course and, if they want one attempt only, the dates** (the earliest and latest start date of the batches they would take).
 2. Make up a topic name for them, 6-64 letters/digits/dashes, hard to guess, for example `icai-vellore-orientation-m4q8z2`.
 3. In GitHub open **watchlist.txt**, click the pencil icon, add one line and click **Commit changes**:
 
@@ -23,7 +23,15 @@ and an alert whenever something changes for your centre and course.
    Southern | Vellore | Orientation | icai-vellore-orientation-m4q8z2
    ```
 
-   Format: `Region | Centre | Course | Topic | Target date (optional, day/month/year)`.
+   To limit a friend to one attempt, add a date range at the end. Only batches that **start inside the range** will alert them:
+
+   ```
+   Southern | Vellore | Orientation | icai-vellore-orientation-m4q8z2 | 12/01/2027 - 28/02/2027
+   ```
+
+   Format: `Region | Centre | Course | Topic | Dates (optional)`. Dates are day/month/year and can be a single date
+   (batches from that date are marked TARGET) or a range (only batches starting in the range are watched).
+   When a friend's dates change, edit their line; they get a fresh "NOW WATCHING" message for the new range.
    Short course names such as `Orientation` work when they match only one course. Use `me` as the topic for your own phone.
    Several friends with the same centre and course can share one topic.
 4. Send the friend this message (change the topic name):
