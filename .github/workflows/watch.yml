@@ -58,8 +58,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: icai_state.json
-          key: icai-state-v3-${{ github.run_id }}
-          restore-keys: icai-state-v3-
+          key: icai-state-v4-${{ github.run_id }}
+          restore-keys: icai-state-v4-
 
       - name: Run watcher
         id: watch
@@ -69,6 +69,7 @@ jobs:
           SEND_TEST: ${{ github.event.inputs.send_test }}
           CHAINED: ${{ github.event.inputs.chained }}
           RUN_MINUTES: ${{ github.event_name == 'schedule' && '55' || (github.event.inputs.continuous == 'true' && '340' || '0') }}
+          WATCHLIST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/watchlist.txt
           CHECK_INTERVAL_SEC: "120"
         run: python icai_batch_watcher.py
 
@@ -77,7 +78,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: icai_state.json
-          key: icai-state-v3-${{ github.run_id }}
+          key: icai-state-v4-${{ github.run_id }}
 
       - name: Start the next session
         if: ${{ !cancelled() && github.event.inputs.continuous == 'true' && github.event.inputs.send_test != 'true' }}
