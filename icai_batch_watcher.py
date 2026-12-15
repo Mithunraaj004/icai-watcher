@@ -493,7 +493,7 @@ def resolve_course(text: str) -> str:
 
 
 def parse_watchlist(text: str) -> tuple[list[dict[str, Any]], list[str]]:
-    """Each line:  Region | Centre | Course | Topic(s) | Target date (last two optional)."""
+    """Each line:  Region | Centre | Course | Topic(s) | Date or date range (last two optional)."""
     lines: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     for no, raw in enumerate(text.splitlines(), 1):
@@ -521,14 +521,27 @@ def parse_watchlist(text: str) -> tuple[list[dict[str, Any]], list[str]]:
             errors.append(f"Line {no}: topic name {bad[:30]!r} must be 6-64 letters, digits, - or _")
             continue
         target = None
+        window = None
         if len(parts) > 4 and parts[4]:
-            target = parse_user_date(parts[4])
-            if target is None:
-                errors.append(f"Line {no}: date {parts[4][:20]!r} must look like 12/01/2027")
-                continue
+            bits = re.split(r"\s+(?:to|-|\u2013|\u2014)\s+", parts[4].strip(), maxsplit=1, flags=re.I)
+            if len(bits) == 2:                                   # a range: ONLY batches starting inside it
+                d1, d2 = parse_user_date(bits[0]), parse_user_date(bits[1])
+                if d1 is None or d2 is None or d2 < d1:
+                    errors.append(f"Line {no}: date range {parts[4][:40]!r} must look like "
+                                  "12/01/2027 - 28/02/2027 (start date first)")
+                    continue
+                window = (d1, d2)
+            else:                                                # one date: mark later batches TARGET
+                target = parse_user_date(parts[4])
+                if target is None:
+                    errors.append(f"Line {no}: date {parts[4][:20]!r} must look like 12/01/2027 "
+                                  "or a range such as 12/01/2027 - 28/02/2027")
+                    continue
         lid = "|".join([norm(region), norm(pou), norm(course), ",".join(sorted(topics))])
+        if window:
+            lid += f"|{window[0]:%Y%m%d}-{window[1]:%Y%m%d}"
         lines.setdefault(lid, {"id": lid, "region": region, "pou": pou, "course": course,
-                               "topics": topics, "target": target, "no": no})
+                               "topics": topics, "target": target, "window": window, "no": no})
     return list(lines.values()), errors
 
 
@@ -552,7 +565,7 @@ def default_lines() -> list[dict[str, Any]]:
     for pou in [p.strip() for p in DEFAULT_POUS.replace(";", ",").split(",") if p.strip()]:
         lid = "|".join([norm(DEFAULT_REGION), norm(pou), norm(DEFAULT_COURSE), "me"])
         out.append({"id": lid, "region": DEFAULT_REGION, "pou": pou, "course": resolve_course(DEFAULT_COURSE),
-                    "topics": ["me"], "target": target, "no": 0})
+                    "topics": ["me"], "target": target, "window": None, "no": 0})
     return out
 
 
@@ -580,8 +593,25 @@ def fmt_batch(r: dict[str, str]) -> str:
             f"Register: {LOGIN_URL}")
 
 
+def visible(line: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
+    """Keep only batches that START inside the line's date range (if it has one)."""
+    w = line.get("window")
+    if w is None or "error" in res:
+        return res
+    rows = []
+    for r in res["rows"]:
+        d = parse_date(r["from_date"])
+        if d and w[0] <= d <= w[1]:
+            rows.append(r)
+    return {**res, "rows": rows}
+
+
 def line_summary(line: dict[str, Any], res: dict[str, Any] | None) -> str:
     head = f"{line['region']} / {line['pou']} / {line['course']}"
+    if line.get("window"):
+        head += f" (batches starting {line['window'][0]:%d-%b-%Y} to {line['window'][1]:%d-%b-%Y})"
+    if res is not None:
+        res = visible(line, res)
     if res is None or "error" in res:
         return f"{head}: could not be read right now"
     if not res["rows"]:
@@ -753,7 +783,7 @@ def main() -> int:
                         state["combo_fail"][key + "|" + ",".join(ln["topics"])] = time.time()
                     continue
                 ls = state["lines"].setdefault(ln["id"], {"initialized": False, "seen": {}, "missing": {}})
-                alerts += process_line(ln, res, ls)
+                alerts += process_line(ln, visible(ln, res), ls)
             wanted = {ln["id"] for ln in lines}
             for stale in [i for i in state["lines"] if i not in wanted]:
                 del state["lines"][stale]                # removed from watchlist -> fresh start if re-added
