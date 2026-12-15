@@ -1,0 +1,23 @@
+# ICAI seat watcher - WATCHLIST
+# One line for each thing to watch. Format (separate the parts with a | sign):
+#
+#   Region | Centre | Course | Who gets the alert | Target date (optional)
+#
+# Who gets the alert:  me   = the owner's private phone topic (the NTFY_TOPIC secret)
+#                      or a topic name for friends, e.g. icai-chennai-oc-x7k2q9
+#                      (several are allowed, separated by commas: me, icai-chennai-oc-x7k2q9)
+# Target date (day/month/year): batches starting on or after it are marked TARGET and sent as
+#                      urgent. Leave it out and every batch is treated as important.
+# Lines starting with # are ignored. Changes here take effect within about 5 minutes.
+#
+# Courses: Advanced (ICITSS) MCS Course | Advanced (ICITSS) MCS Course - Weekend |
+#          AICITSS - Advanced Information Technology | ICITSS - Information Technology |
+#          ICITSS - Orientation Course      (short names like "Orientation" also work)
+# Regions: Central, Eastern, Foreign, Northern, Southern, Western
+# Centre:  copy the spelling from the "Pou" dropdown on the ICAI page.
+
+Southern | CHENNAI      | ICITSS - Orientation Course | me | 12/01/2027
+Southern | Chengalpattu | ICITSS - Orientation Course | me | 12/01/2027
+
+# Example of a line for a friend (remove the # at the start and use your own topic name):
+# Southern | CHENNAI | Orientation | icai-chennai-orientation-k7x29q
