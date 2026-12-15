@@ -1,16 +1,18 @@
 """ICAI ICITSS Orientation Course seat watcher  (GitHub Actions + ntfy phone alerts)
 
-Watches ONLY "ICITSS - Orientation Course" for Southern region at two centres:
-    * CHENNAI        (ICAI Bhawan, Nungambakkam)   - batches like ICITSSOC__CHENNAI_144
-    * Chengalpattu   (ICAI Salai)                  - batches like ICITSSOC__Chengalpattu_36
+Watches every line of watchlist.txt: "Region | Centre | Course | Alert topics | Target date".
+Each line alerts its own ntfy topic(s), so friends only install the ntfy app and subscribe -
+no GitHub account needed. "me" in the topics column means the owner's private NTFY_TOPIC secret.
+Without a watchlist it falls back to REGION / POUS / COURSE / TARGET_FROM environment variables.
 
 It re-checks every CHECK_INTERVAL_SEC (default 60 s) for RUN_MINUTES (default: one check) and
 sends a phone notification for EVERY change:
     new batch | seats changed | dates / time / open-for changed | batch removed (full or closed)
-Batches that start on or after CUTOFF (12-Jan-2027) are marked TARGET and sent as URGENT.
+Lines with a target date mark batches starting on/after it as TARGET (URGENT).
 
 Environment variables
     NTFY_TOPIC          (required) private topic you subscribed to in the ntfy app
+    WATCHLIST_URL       raw URL of watchlist.txt, re-read every check (edits apply within minutes)
     RUN_MINUTES         keep checking for this many minutes (0 = a single check)
     CHECK_INTERVAL_SEC  seconds between checks (default 60)
     EVENT_NAME          github.event_name ("workflow_dispatch" = run started by you -> status message)
@@ -40,10 +42,20 @@ from playwright.sync_api import sync_playwright
 # --------------------------------------------------------------------------- settings
 URL = os.environ.get("ICAI_URL", "https://www.icaionlineregistration.org/launchbatchdetail.aspx")
 LOGIN_URL = "https://www.icaionlineregistration.org/Admin_Module/Login.aspx"
-REGION = "Southern"
-POUS = ("CHENNAI", "Chengalpattu")
-COURSE = "ICITSS - Orientation Course"
-CUTOFF = dt.date(2027, 1, 12)            # batches starting on/after this are TARGET batches
+def _clean(name: str, default: str) -> str:
+    return (os.environ.get(name, "") or "").strip() or default
+
+
+# Used only when there is no watchlist.txt (see below). Normally everything comes from watchlist.txt.
+DEFAULT_REGION = _clean("REGION", "Southern")
+DEFAULT_POUS = _clean("POUS", "CHENNAI,Chengalpattu")
+DEFAULT_COURSE = _clean("COURSE", "ICITSS - Orientation Course")
+DEFAULT_TARGET = _clean("TARGET_FROM", "12/01/2027")
+KNOWN_COURSES = ("Advanced (ICITSS) MCS Course", "Advanced (ICITSS) MCS Course - Weekend",
+                 "AICITSS - Advanced Information Technology", "ICITSS - Information Technology",
+                 "ICITSS - Orientation Course")
+WATCHLIST_URL = os.environ.get("WATCHLIST_URL", "").strip()
+WATCHLIST_FILE = Path("watchlist.txt")
 LOW_SEATS = 15                            # flag "filling fast" at or below this
 
 RUN_MINUTES = float(os.environ.get("RUN_MINUTES", "0") or 0)
@@ -108,15 +120,13 @@ def ascii_header(text: str) -> str:
     return text.encode("ascii", "replace").decode("ascii").replace("\n", " ")
 
 
-def send_ntfy(title: str, message: str, priority: str = "high", tags: str = "bell",
+def send_ntfy(topic: str, title: str, message: str, priority: str = "high", tags: str = "bell",
               click: str = LOGIN_URL) -> None:
-    if not NTFY_TOPIC:
-        raise WatcherError("Secret NTFY_TOPIC is missing (Settings > Secrets and variables > Actions).")
     last: Exception | None = None
     for attempt in (1, 2, 3):
         try:
             r = requests.post(
-                f"{NTFY_SERVER}/{NTFY_TOPIC}",
+                f"{NTFY_SERVER}/{topic}",
                 data=message.encode("utf-8"),
                 headers={"Title": ascii_header(title), "Priority": priority,
                          "Tags": ascii_header(tags), "Click": click},
@@ -130,15 +140,22 @@ def send_ntfy(title: str, message: str, priority: str = "high", tags: str = "bel
     raise WatcherError(f"ntfy send failed after 3 tries: {last}")
 
 
-def notify(title: str, message: str, **kw: Any) -> bool:
-    """Send, but never let a notification problem stop the watcher."""
-    log(f"NOTIFY [{kw.get('priority', 'high')}] {ascii_header(title)}")
-    try:
-        send_ntfy(title, message, **kw)
-        return True
-    except Exception as exc:
-        log(f"NOTIFY FAILED: {exc}")
-        return False
+def notify(title: str, message: str, topics: Any = ("me",), **kw: Any) -> bool:
+    """Send to each topic ("me" = owner's private topic). Never lets a send problem stop the watcher."""
+    ok = False
+    for t in topics:
+        real = NTFY_TOPIC if t == "me" else t
+        who = "me" if t == "me" else "shared-topic"          # never print topic names in public logs
+        if not real:
+            log(f"NOTIFY skipped ({who}): no topic configured")
+            continue
+        log(f"NOTIFY [{kw.get('priority', 'high')}] -> {who}: {ascii_header(title)}")
+        try:
+            send_ntfy(real, title, message, **kw)
+            ok = True
+        except Exception as exc:
+            log(f"NOTIFY FAILED ({who}): {exc}")
+    return ok
 
 
 # --------------------------------------------------------------------------- helpers
@@ -149,9 +166,21 @@ def parse_date(v: str) -> dt.date | None:
         return None
 
 
-def is_target(row: dict[str, str]) -> bool:
+def parse_user_date(text: str) -> dt.date | None:
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d", "%d-%m-%Y"):
+        try:
+            return dt.datetime.strptime(text.strip(), fmt).date()
+        except ValueError:
+            pass
+    return None
+
+
+def is_target(row: dict[str, str], target: dt.date | None) -> bool:
+    """No target date on the line = every batch counts as a target."""
+    if target is None:
+        return True
     d = parse_date(row.get("from_date", ""))
-    return bool(d and d >= CUTOFF)
+    return bool(d and d >= target)
 
 
 def _to24(h: int, m: int, ap: str) -> float:
@@ -188,18 +217,15 @@ def short_session(s: str) -> str:
 
 # --------------------------------------------------------------------------- state
 def load_state() -> dict[str, Any]:
-    fresh: dict[str, Any] = {"v": 3, "initialized": False, "seen": {}, "missing": {},
-                             "last_heartbeat": 0, "last_heartbeat_date": "", "last_failure_alert": 0,
-                             "failing": False}
+    fresh: dict[str, Any] = {"v": 4, "lines": {}, "daily": {}, "last_failure_alert": 0, "failing": False,
+                             "combo_fail": {}, "wl_errors_sig": ""}
     try:
         d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-        if isinstance(d, dict) and d.get("v") == 3 and isinstance(d.get("seen"), dict):
+        if isinstance(d, dict) and d.get("v") == 4 and isinstance(d.get("lines"), dict):
             for k, v in fresh.items():
                 d.setdefault(k, v)
-            if not d["last_heartbeat_date"] and d["last_heartbeat"]:      # upgrade from older state
-                d["last_heartbeat_date"] = dt.datetime.fromtimestamp(d["last_heartbeat"], IST).strftime("%Y-%m-%d")
             return d
-        log("State file has an unknown format; starting a fresh baseline.")
+        log("State file has an older/unknown format; starting a fresh baseline.")
     except FileNotFoundError:
         pass
     except Exception as exc:
@@ -292,11 +318,11 @@ def find_option(page, label: str, timeout: float = 20) -> dict[str, Any]:
     raise WatcherError(f"Option '{label}' not found in any dropdown. Dropdowns now show: {seen}")
 
 
-def apply_filters(page, pou: str) -> None:
+def apply_filters(page, region: str, pou: str, course: str) -> None:
     """Select Region, Pou, Course; re-verify because each postback may reset the others."""
     for _ in range(6):
         all_ok = True
-        for label in (REGION, pou, COURSE):
+        for label in (region, pou, course):
             info = find_option(page, label)
             if info["selected"]:
                 continue
@@ -305,7 +331,7 @@ def apply_filters(page, pou: str) -> None:
             settle(page)
         if all_ok:
             return
-    raise WatcherError(f"Could not keep the filters {REGION} / {pou} / {COURSE} selected.")
+    raise WatcherError(f"Could not keep the filters {region} / {pou} / {course} selected.")
 
 
 def body_text(page) -> str:
@@ -357,18 +383,21 @@ def read_rows(page) -> list[list[str]]:
     raise WatcherError("Could not read the result table (the page kept reloading).")
 
 
+def norm(text: str) -> str:
+    return " ".join((text or "").replace("\u2013", "-").replace("\u2014", "-").split()).casefold()
+
+
 def pou_matches(cell: str, pou: str) -> bool:
     a, b = cell.strip().casefold(), pou.strip().casefold()
     return bool(a) and (a == b or a in b or b in a)
 
 
-def fetch_pou(page, pou: str) -> dict[str, Any]:
-    """Return {'rows': [...], 'valid': bool} for one centre."""
+def fetch_pou(page, region: str, pou: str, course: str) -> dict[str, Any]:
+    """Return {'rows': [...], 'valid': bool} for one region / centre / course."""
     open_page(page)
     table_seen = False
-    raw: list[list[str]] = []
     for attempt in (1, 2):
-        apply_filters(page, pou)
+        apply_filters(page, region, pou, course)
         click_get_list(page)
         table_seen = wait_for_table(page, 25 if attempt == 1 else 15)
         if table_seen:
@@ -378,10 +407,12 @@ def fetch_pou(page, pou: str) -> dict[str, Any]:
 
     rows: dict[str, dict[str, str]] = {}
     other = 0
+    other_course = 0
     for c in raw:
         if parse_date(c[2]) is None:
             continue                                         # header or filler row
-        if "orientation" not in c[6].casefold():
+        if norm(c[6]) != norm(course):
+            other_course += 1
             continue
         if not pou_matches(c[5], pou):
             other += 1
@@ -389,52 +420,155 @@ def fetch_pou(page, pou: str) -> dict[str, Any]:
         rows[c[0]] = {"batch_no": c[0], "seats": c[1], "from_date": c[2], "to_date": c[3],
                       "batch_time": c[4], "pou": pou, "course": c[6], "open_for": c[7],
                       "venue": c[8] if len(c) > 8 else "", "session": session_of(c[4])}
-    log(f"{pou}: table_seen={table_seen}, {len(rows)} batch row(s)"
-        + (f", ignored {other} row(s) of other centres" if other else ""))
+    log(f"{pou} / {course}: table_seen={table_seen}, {len(rows)} batch row(s)"
+        + (f", ignored {other} row(s) of other centres" if other else "")
+        + (f", ignored {other_course} row(s) of other courses" if other_course else ""))
     if not table_seen:
         dump_debug(page, f"no_table_{pou}")
     # A result is trustworthy if we saw the table, or the filters are still correctly selected.
     valid = table_seen
     if not valid:
         try:
-            valid = all(find_option(page, lbl, timeout=2)["selected"] for lbl in (REGION, pou, COURSE))
+            valid = all(find_option(page, lbl, timeout=2)["selected"] for lbl in (region, pou, course))
         except WatcherError:
             valid = False
     return {"rows": list(rows.values()), "valid": valid}
 
 
-def fetch_all() -> dict[str, dict[str, Any]]:
+def combo_key(region: str, pou: str, course: str) -> str:
+    return f"{norm(region)}|{norm(pou)}|{norm(course)}"
+
+
+def fetch_all(combos: list[tuple[str, str, str]], kick=lambda: None) -> dict[str, dict[str, Any]]:
+    """One browser, one visit per distinct region/centre/course. A problem with one entry
+    (for example a misspelt centre) is recorded for that entry only and never blocks the others."""
+    out: dict[str, dict[str, Any]] = {}
     with sync_playwright() as pw:
         kwargs: dict[str, Any] = {"headless": True}
         if BROWSER_EXECUTABLE:
             kwargs["executable_path"] = BROWSER_EXECUTABLE
         if BROWSER_ARGS:
             kwargs["args"] = BROWSER_ARGS
-        browser = pw.chromium.launch(**kwargs)
+        try:
+            browser = pw.chromium.launch(**kwargs)
+        except Exception as exc:
+            raise WatcherError(f"Browser could not start: {exc}") from exc
         try:
             ctx = browser.new_context(user_agent=UA, locale="en-IN", timezone_id="Asia/Kolkata",
                                       viewport={"width": 1366, "height": 900})
             page = ctx.new_page()
             page.set_default_timeout(20000)
             page.set_default_navigation_timeout(45000)
-            try:
-                return {pou: fetch_pou(page, pou) for pou in POUS}
-            except WatcherError:
-                dump_debug(page, "failure")
-                raise
-            except Exception as exc:
-                dump_debug(page, "failure")
-                raise WatcherError(f"{type(exc).__name__}: {exc}") from exc
+            for region, pou, course in combos:
+                kick()
+                key = combo_key(region, pou, course)
+                try:
+                    out[key] = fetch_pou(page, region, pou, course)
+                except WatcherError as exc:
+                    dump_debug(page, f"failure_{pou}")
+                    out[key] = {"error": str(exc)}
+                except Exception as exc:
+                    dump_debug(page, f"failure_{pou}")
+                    out[key] = {"error": f"{type(exc).__name__}: {exc}"}
         finally:
             try:
                 browser.close()
             except Exception:
                 pass
+    return out
+
+
+# --------------------------------------------------------------------------- watchlist
+TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+def resolve_course(text: str) -> str:
+    """Accept short names such as 'Orientation' when they match exactly one known course."""
+    n = norm(text)
+    for c in KNOWN_COURSES:
+        if norm(c) == n:
+            return c
+    hits = [c for c in KNOWN_COURSES if n and n in norm(c)]
+    return hits[0] if len(hits) == 1 else text.strip()
+
+
+def parse_watchlist(text: str) -> tuple[list[dict[str, Any]], list[str]]:
+    """Each line:  Region | Centre | Course | Topic(s) | Target date (last two optional)."""
+    lines: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    for no, raw in enumerate(text.splitlines(), 1):
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = [p.strip() for p in s.split("|")]
+        if len(parts) < 3 or not all(parts[:3]):
+            errors.append(f"Line {no} needs 'Region | Centre | Course | Topic | Date': {s[:80]!r}")
+            continue
+        region, pou, course = parts[0], parts[1], resolve_course(parts[2])
+        topics: list[str] = []
+        bad = ""
+        for t in re.split(r"[,\s]+", (parts[3] if len(parts) > 3 else "").strip() or "me"):
+            if not t:
+                continue
+            if t.lower() == "me":
+                t = "me"
+            elif not TOPIC_RE.match(t):
+                bad = t
+                break
+            if t not in topics:
+                topics.append(t)
+        if bad:
+            errors.append(f"Line {no}: topic name {bad[:30]!r} must be 6-64 letters, digits, - or _")
+            continue
+        target = None
+        if len(parts) > 4 and parts[4]:
+            target = parse_user_date(parts[4])
+            if target is None:
+                errors.append(f"Line {no}: date {parts[4][:20]!r} must look like 12/01/2027")
+                continue
+        lid = "|".join([norm(region), norm(pou), norm(course), ",".join(sorted(topics))])
+        lines.setdefault(lid, {"id": lid, "region": region, "pou": pou, "course": course,
+                               "topics": topics, "target": target, "no": no})
+    return list(lines.values()), errors
+
+
+def read_watchlist_text() -> tuple[str, str]:
+    if WATCHLIST_URL:
+        try:
+            r = requests.get(WATCHLIST_URL, timeout=15, headers={"Cache-Control": "no-cache"})
+            r.raise_for_status()
+            return r.text, "online"
+        except requests.RequestException as exc:
+            log(f"Could not download the watchlist ({exc}); using the copy checked out with the code.")
+    try:
+        return WATCHLIST_FILE.read_text(encoding="utf-8"), "file"
+    except FileNotFoundError:
+        return "", "none"
+
+
+def default_lines() -> list[dict[str, Any]]:
+    target = parse_user_date(DEFAULT_TARGET)
+    out = []
+    for pou in [p.strip() for p in DEFAULT_POUS.replace(";", ",").split(",") if p.strip()]:
+        lid = "|".join([norm(DEFAULT_REGION), norm(pou), norm(DEFAULT_COURSE), "me"])
+        out.append({"id": lid, "region": DEFAULT_REGION, "pou": pou, "course": resolve_course(DEFAULT_COURSE),
+                    "topics": ["me"], "target": target, "no": 0})
+    return out
+
+
+def load_lines() -> tuple[list[dict[str, Any]], list[str], str]:
+    text, src = read_watchlist_text()
+    lines, errors = parse_watchlist(text)
+    if not lines and not errors:
+        log("No watchlist.txt found/non-empty: using REGION/POUS/COURSE defaults.")
+        return default_lines(), [], "defaults"
+    return lines, errors, src
 
 
 # --------------------------------------------------------------------------- messages
 def fmt_batch(r: dict[str, str]) -> str:
     return (f"Centre: {r['pou']}\n"
+            f"Course: {r['course']}\n"
             f"Batch: {r['batch_no']}\n"
             f"Seats available: {r['seats']}\n"
             f"Dates: {r['from_date']} to {r['to_date']}\n"
@@ -446,82 +580,111 @@ def fmt_batch(r: dict[str, str]) -> str:
             f"Register: {LOGIN_URL}")
 
 
-def status_text(results: dict[str, dict[str, Any]]) -> str:
-    lines = []
-    for pou, res in results.items():
-        lines.append(f"{pou}: {len(res['rows'])} batch(es)")
-        for r in res["rows"]:
-            tag = "TARGET" if is_target(r) else "before 12-Jan-2027"
-            lines.append(f"  - {r['batch_no']} | {r['from_date']} to {r['to_date']} | "
-                         f"{short_session(r['session'])} | seats {r['seats']} | {tag}")
-    return "\n".join(lines)
+def line_summary(line: dict[str, Any], res: dict[str, Any] | None) -> str:
+    head = f"{line['region']} / {line['pou']} / {line['course']}"
+    if res is None or "error" in res:
+        return f"{head}: could not be read right now"
+    if not res["rows"]:
+        return f"{head}: no batches listed right now"
+    out = [f"{head}: {len(res['rows'])} batch(es)"]
+    for r in res["rows"]:
+        tag = ""
+        if line["target"] is not None:
+            tag = " | TARGET" if is_target(r, line["target"]) else f" | before {line['target']:%d-%b-%Y}"
+        out.append(f"  - {r['batch_no']} | {r['from_date']} to {r['to_date']} | "
+                   f"{short_session(r['session'])} | seats {r['seats']}{tag}")
+    return "\n".join(out)
 
 
 # --------------------------------------------------------------------------- change detection
-def process(results: dict[str, dict[str, Any]], state: dict[str, Any]) -> int:
-    """Compare with the previous state and send alerts. Returns the number of alerts sent."""
-    seen: dict[str, Any] = state["seen"]
-    missing: dict[str, int] = state["missing"]
-    baseline = not state["initialized"]
+def process_line(line: dict[str, Any], res: dict[str, Any], ls: dict[str, Any]) -> int:
+    """Compare one watchlist line with what was seen before and alert its topics. Returns alerts sent."""
+    seen: dict[str, Any] = ls["seen"]
+    missing: dict[str, int] = ls["missing"]
+    pou, topics, tdate = line["pou"], line["topics"], line["target"]
+    has_target = tdate is not None
+    baseline = not ls["initialized"]
+    current = {r["batch_no"]: r for r in res["rows"]}
     alerts = 0
 
-    for pou, res in results.items():
-        prefix = pou.casefold() + "|"
-        current = {prefix + r["batch_no"]: r for r in res["rows"]}
-
-        for key, r in current.items():
-            missing.pop(key, None)
-            prev = seen.get(key)
-            target = is_target(r)
-            prio = "urgent" if target else "high"
-            label = "TARGET " if target else ""
-            if prev is None:
-                if baseline and not target:
-                    pass                                      # first run: just learn existing batches
-                else:
-                    notify(f"NEW {label}BATCH - {pou} - {short_session(r['session'])}",
-                           "NEW BATCH LISTED\n\n" + fmt_batch(r),
-                           priority=prio, tags="rotating_light,new" if target else "new")
-                    alerts += 1
+    for key, r in current.items():
+        missing.pop(key, None)
+        prev = seen.get(key)
+        target = is_target(r, tdate)
+        prio = "urgent" if target else "high"
+        label = "TARGET " if (target and has_target) else ""
+        if prev is None:
+            if baseline and not (target and has_target):
+                pass                                   # first sight of this line: just learn the batches
             else:
-                changes = [(name, prev.get(f), r.get(f)) for f, name in TRACKED_FIELDS
-                           if str(prev.get(f)) != str(r.get(f))]
-                if changes:
-                    detail = "\n".join(f"{name}: {old} -> {new}" for name, old, new in changes)
-                    seat_change = any(n == "Seats" for n, _, _ in changes)
-                    low = False
-                    if seat_change:
-                        try:
-                            low = int(r["seats"]) <= LOW_SEATS
-                        except ValueError:
-                            pass
-                    head = ("SEATS FILLING FAST" if low else "SEATS CHANGED") if seat_change else "DETAILS CHANGED"
-                    notify(f"{head} - {pou} {label}".strip() + f" - {r['batch_no'][-12:]}",
-                           f"{head}\n{detail}\n\n" + fmt_batch(r),
-                           priority="urgent" if (target or low) else "high", tags="bell")
-                    alerts += 1
-            seen[key] = r
+                notify(f"NEW {label}BATCH - {pou} - {short_session(r['session'])}",
+                       "NEW BATCH LISTED\n\n" + fmt_batch(r), topics,
+                       priority=prio, tags="rotating_light,new" if target else "new")
+                alerts += 1
+        else:
+            changes = [(name, prev.get(f), r.get(f)) for f, name in TRACKED_FIELDS
+                       if str(prev.get(f)) != str(r.get(f))]
+            if changes:
+                detail = "\n".join(f"{name}: {old} -> {new}" for name, old, new in changes)
+                seat_change = any(n == "Seats" for n, _, _ in changes)
+                low = False
+                if seat_change:
+                    try:
+                        low = int(r["seats"]) <= LOW_SEATS
+                    except ValueError:
+                        pass
+                head = ("SEATS FILLING FAST" if low else "SEATS CHANGED") if seat_change else "DETAILS CHANGED"
+                notify(f"{head} - {pou} {label}".strip() + f" - {r['batch_no'][-12:]}",
+                       f"{head}\n{detail}\n\n" + fmt_batch(r), topics,
+                       priority="urgent" if (target or low) else "high", tags="bell")
+                alerts += 1
+        seen[key] = r
 
-        if res["valid"]:                                      # only trust "missing" on a valid result
-            for key in [k for k in seen if k.startswith(prefix) and k not in current]:
-                missing[key] = missing.get(key, 0) + 1
-                if missing[key] >= REMOVAL_CONFIRMATIONS:
-                    old = seen.pop(key)
-                    missing.pop(key, None)
-                    notify(f"BATCH GONE (full/closed?) - {pou} - {old['batch_no'][-12:]}",
-                           "BATCH NO LONGER LISTED - seats may be full or registration closed.\n\n"
-                           + fmt_batch(old),
-                           priority="urgent" if is_target(old) else "high", tags="x")
-                    alerts += 1
+    if baseline and not has_target:
+        notify(f"NOW WATCHING - {pou}",
+               "You will get an alert here when a batch is added, its seats change, or it is removed.\n\n"
+               + line_summary(line, res), topics, priority="default", tags="eyes")
+        alerts += 1
 
-    state["initialized"] = True
+    if res["valid"]:                                   # only trust "missing" on a valid result
+        for key in [k for k in seen if k not in current]:
+            missing[key] = missing.get(key, 0) + 1
+            if missing[key] >= REMOVAL_CONFIRMATIONS:
+                old = seen.pop(key)
+                missing.pop(key, None)
+                notify(f"BATCH GONE (full/closed?) - {pou} - {old['batch_no'][-12:]}",
+                       "BATCH NO LONGER LISTED - seats may be full or registration closed.\n\n"
+                       + fmt_batch(old), topics,
+                       priority="urgent" if is_target(old, tdate) else "high", tags="x")
+                alerts += 1
+    ls["initialized"] = True
     return alerts
 
 
-def daily_status_due(state: dict[str, Any], now: dt.datetime | None = None) -> bool:
+def daily_due(last_date: str, now: dt.datetime | None = None) -> bool:
     """True once per IST calendar day, after HEARTBEAT_HOUR_IST."""
     now = now or now_ist()
-    return now.hour >= HEARTBEAT_HOUR_IST and state.get("last_heartbeat_date") != now.strftime("%Y-%m-%d")
+    return now.hour >= HEARTBEAT_HOUR_IST and last_date != now.strftime("%Y-%m-%d")
+
+
+def send_daily(lines: list[dict[str, Any]], results: dict[str, Any], state: dict[str, Any],
+               only_me: bool = False, why: str = "daily status") -> None:
+    """One 'still alive' message per topic (each topic sees only its own watchlist lines)."""
+    by_topic: dict[str, list[dict[str, Any]]] = {}
+    for ln in lines:
+        for t in ln["topics"]:
+            if only_me and t != "me":
+                continue
+            by_topic.setdefault(t, []).append(ln)
+    today = now_ist().strftime("%Y-%m-%d")
+    for topic, tl in by_topic.items():
+        if not only_me and not daily_due(state["daily"].get(topic, "")):
+            continue
+        body = "\n\n".join(line_summary(ln, results.get(combo_key(ln["region"], ln["pou"], ln["course"]))) for ln in tl)
+        if notify(f"ICAI watcher OK - {why}",
+                  f"Still watching, checking about every {CHECK_INTERVAL_SEC:.0f}s.\n\n{body}",
+                  [topic], priority="default", tags="white_check_mark"):
+            state["daily"][topic] = today
 
 
 # --------------------------------------------------------------------------- main loop
@@ -531,8 +694,7 @@ def main() -> int:
         return 2
 
     if os.environ.get("SEND_TEST", "").lower() == "true":
-        ok = notify("ICAI watcher test", "Phone alerts are working. Watching CHENNAI and Chengalpattu "
-                    f"(Orientation Course) for batches from {CUTOFF:%d-%b-%Y}.",
+        ok = notify("ICAI watcher test", "Phone alerts are working.", ["me"],
                     priority="default", tags="white_check_mark")
         return 0 if ok else 1
 
@@ -542,41 +704,78 @@ def main() -> int:
     ok_checks = 0
     first = True
     log(f"Watcher started: every {CHECK_INTERVAL_SEC:.0f}s for "
-        f"{'one check' if deadline is None else f'{RUN_MINUTES:.0f} min'}; centres: {', '.join(POUS)}")
+        f"{'one check' if deadline is None else f'{RUN_MINUTES:.0f} min'}")
 
     while True:
         started = time.time()
         watchdog.kick()
         try:
-            results = fetch_all()
+            lines, wl_errors, src = load_lines()
+            sig = "|".join(wl_errors)
+            if sig != state.get("wl_errors_sig"):
+                state["wl_errors_sig"] = sig
+                if wl_errors:
+                    notify("ICAI watcher: watchlist problem",
+                           "These lines in watchlist.txt were skipped:\n" + "\n".join(wl_errors),
+                           ["me"], priority="default", tags="warning")
+            if not lines:
+                raise WatcherError("watchlist.txt has no valid lines.")
+            combos: list[tuple[str, str, str]] = []
+            seen_keys: set[str] = set()
+            for ln in lines:
+                k = combo_key(ln["region"], ln["pou"], ln["course"])
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    combos.append((ln["region"], ln["pou"], ln["course"]))
+            if first:
+                log(f"Watchlist ({src}): {len(lines)} line(s), {len(combos)} distinct page visit(s) per check")
+
+            results = fetch_all(combos, watchdog.kick)
+            good = {k: v for k, v in results.items() if "error" not in v}
+            if not good:
+                raise WatcherError(next(iter(results.values()))["error"] if results else "nothing to check")
             ok_checks += 1
             if state.get("failing"):
                 notify("ICAI watcher recovered", "The ICAI page can be read again. Monitoring continues.",
-                       priority="default", tags="white_check_mark")
+                       ["me"], priority="default", tags="white_check_mark")
                 state["failing"] = False
-            alerts = process(results, state)
-            summary = status_text(results)
+
+            alerts = 0
+            for ln in lines:
+                key = combo_key(ln["region"], ln["pou"], ln["course"])
+                res = results[key]
+                if "error" in res:                       # this one entry is broken; others carry on
+                    last = state["combo_fail"].get(key + "|" + ",".join(ln["topics"]), 0)
+                    if time.time() - last > FAILURE_ALERT_GAP_SEC:
+                        notify("ICAI watcher: one entry could not be read",
+                               f"{ln['region']} / {ln['pou']} / {ln['course']}\n{res['error']}",
+                               ["me"], priority="default", tags="warning")
+                        state["combo_fail"][key + "|" + ",".join(ln["topics"])] = time.time()
+                    continue
+                ls = state["lines"].setdefault(ln["id"], {"initialized": False, "seen": {}, "missing": {}})
+                alerts += process_line(ln, res, ls)
+            wanted = {ln["id"] for ln in lines}
+            for stale in [i for i in state["lines"] if i not in wanted]:
+                del state["lines"][stale]                # removed from watchlist -> fresh start if re-added
+
             if first:
-                log("Current listing:\n" + summary)
+                log("Current listing:\n" + "\n\n".join(
+                    line_summary(ln, results.get(combo_key(ln["region"], ln["pou"], ln["course"]))) for ln in lines))
             manual = EVENT_NAME == "workflow_dispatch" and not CHAINED_RUN and first
-            if manual or daily_status_due(state):
-                why = "manual check" if manual else "daily status"
-                notify(f"ICAI watcher OK - {why}",
-                       f"Orientation Course, checking about every {CHECK_INTERVAL_SEC:.0f}s. "
-                       f"Target: batches from {CUTOFF:%d-%b-%Y}.\n\n{summary}",
-                       priority="default", tags="white_check_mark")
-                state["last_heartbeat"] = time.time()
-                state["last_heartbeat_date"] = now_ist().strftime("%Y-%m-%d")
+            if manual:
+                send_daily(lines, results, state, only_me=True, why="manual check")
+            else:
+                send_daily(lines, results, state)
             log(f"Check OK. Alerts sent this check: {alerts}")
         except WatcherError as exc:
             log(f"CHECK FAILED: {exc}")
             state["failing"] = True
             gap = time.time() - state["last_failure_alert"]
             if gap > FAILURE_ALERT_GAP_SEC or (EVENT_NAME == "workflow_dispatch" and not CHAINED_RUN and first):
-                notify("ICAI watcher: check failed", f"{exc}\n\nCheck manually: {URL}",
+                notify("ICAI watcher: check failed", f"{exc}\n\nCheck manually: {URL}", ["me"],
                        priority="default", tags="warning", click=URL)
                 state["last_failure_alert"] = time.time()
-        except Exception as exc:                              # unexpected bug: keep the loop alive
+        except Exception as exc:                          # unexpected bug: keep the loop alive
             log(f"UNEXPECTED ERROR: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
             state["failing"] = True
         save_state(state)
@@ -584,11 +783,10 @@ def main() -> int:
 
         if deadline is None:
             break
-        wait = CHECK_INTERVAL_SEC - (time.time() - started)
-        if time.time() + max(wait, 0) + 5 > deadline:
+        wait = max(CHECK_INTERVAL_SEC - (time.time() - started), 20)    # never hammer ICAI
+        if time.time() + wait + 5 > deadline:
             break
-        if wait > 0:
-            time.sleep(wait)
+        time.sleep(wait)
 
     log(f"Run finished. Successful checks: {ok_checks}")
     return 0 if ok_checks else 1
