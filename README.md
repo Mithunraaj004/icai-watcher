@@ -46,6 +46,6 @@ If the centre or course is spelled wrongly, you (not your friends) get a message
 
 - Topic names work like a shared password: anyone who knows one can read (and could post to) that topic.
   Alerts contain only public batch information. Use a random-looking name and share it only with that friend.
-- Every different region/centre/course adds about 10 seconds to each check. Up to about 8 different combinations is comfortable at the current 2-minute interval.
+- Every different region/centre/course is one more page visit per check. The watcher uses up to 3 browsers at once, and it checks entries that keep showing no batches more quickly, so about 8 to 12 different combinations fit comfortably inside the 2-minute interval. Beyond that, checks take longer than 2 minutes.
 - Please don't lower the interval below 2 minutes. Too many requests can get GitHub's servers blocked by ICAI for everyone.
 - Everything depends on GitHub Actions and on ICAI not blocking GitHub's servers. It can be delayed or fail, so also check the ICAI site yourself around the expected opening.
