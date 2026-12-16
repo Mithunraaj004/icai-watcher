@@ -63,6 +63,7 @@ CHECK_INTERVAL_SEC = float(os.environ.get("CHECK_INTERVAL_SEC", "60") or 60)
 HEARTBEAT_HOUR_IST = 9                    # daily "still alive" message, sent once a day after this hour (IST)
 FAILURE_ALERT_GAP_SEC = 3 * 3600          # do not spam if ICAI is down
 REMOVAL_CONFIRMATIONS = 2                 # a batch must be missing this many checks in a row
+WAIT_SCALE = float(os.environ.get("WAIT_SCALE", "1") or 1)   # testing only: shortens page waits
 WATCHDOG_SEC = 300                        # kill the run if one check hangs this long
 
 STATE_FILE = Path("icai_state.json")
@@ -347,6 +348,11 @@ def wait_for_table(page, timeout: float) -> bool:
         t = body_text(page)
         if "Available Seats" in t and "Batch No" in t:
             return True
+        try:                                           # header wording may differ: real data rows count too
+            if any(parse_date(c[2]) for c in page.evaluate(ROWS_JS)):
+                return True
+        except PWError:
+            pass
         time.sleep(0.5)
     return False
 
@@ -396,13 +402,18 @@ def fetch_pou(page, region: str, pou: str, course: str) -> dict[str, Any]:
     """Return {'rows': [...], 'valid': bool} for one region / centre / course."""
     open_page(page)
     table_seen = False
-    for attempt in (1, 2):
+    for attempt in (1, 2, 3):
+        if attempt == 3:
+            open_page(page)                            # last try: start again from a freshly loaded page
         apply_filters(page, region, pou, course)
         click_get_list(page)
-        table_seen = wait_for_table(page, 25 if attempt == 1 else 15)
+        table_seen = wait_for_table(page, (25, 15, 20)[attempt - 1] * WAIT_SCALE)
         if table_seen:
             break
         log(f"{pou}: result table not visible after attempt {attempt}; retrying.")
+    if not table_seen:
+        snippet = " ".join(body_text(page).split())[:300]
+        log(f"{pou}: ICAI page text after 3 tries: {snippet!r}")
     raw = read_rows(page)
 
     rows: dict[str, dict[str, str]] = {}
@@ -432,7 +443,7 @@ def fetch_pou(page, region: str, pou: str, course: str) -> dict[str, Any]:
             valid = all(find_option(page, lbl, timeout=2)["selected"] for lbl in (region, pou, course))
         except WatcherError:
             valid = False
-    return {"rows": list(rows.values()), "valid": valid}
+    return {"rows": list(rows.values()), "valid": valid, "table_seen": table_seen}
 
 
 def combo_key(region: str, pou: str, course: str) -> str:
@@ -579,18 +590,81 @@ def load_lines() -> tuple[list[dict[str, Any]], list[str], str]:
 
 
 # --------------------------------------------------------------------------- messages
-def fmt_batch(r: dict[str, str]) -> str:
-    return (f"Centre: {r['pou']}\n"
-            f"Course: {r['course']}\n"
-            f"Batch: {r['batch_no']}\n"
-            f"Seats available: {r['seats']}\n"
-            f"Dates: {r['from_date']} to {r['to_date']}\n"
-            f"Time (as shown by ICAI): {r['batch_time']}\n"
-            f"Session: {r['session']}\n"
-            f"Open for: {r['open_for']}\n"
-            f"Venue: {r['venue'] or 'n/a'}\n"
-            f"Detected: {now_ist():%d-%b %H:%M} IST\n\n"
-            f"Register: {LOGIN_URL}")
+# Phone notifications are plain text. The TITLE says what happened (ASCII only: it travels in an
+# HTTP header). The BODY always has the same order: seats, dates, time, place, batch id, then
+# a "NEXT" line telling the reader exactly what to do.
+def seat_num(seats: Any) -> int | None:
+    try:
+        return int(str(seats).strip())
+    except ValueError:
+        return None
+
+
+def seats_title(seats: Any) -> str:
+    n = seat_num(seats)
+    return str(seats) if n is None else ("FULL" if n == 0 else f"{n} seats")
+
+
+def seats_line(seats: Any) -> str:
+    n = seat_num(seats)
+    return str(seats) if n is None else ("0 - FULL right now" if n == 0 else str(n))
+
+
+def pretty_dates(a: str, b: str) -> str:
+    d1, d2 = parse_date(a), parse_date(b)
+    if not d1 or not d2:
+        return f"{a} to {b}"
+    if d1.year == d2.year:
+        return f"{d1.day} {d1:%b} - {d2.day} {d2:%b %Y}"
+    return f"{d1.day} {d1:%b %Y} - {d2.day} {d2:%b %Y}"
+
+
+def _clock(h: str, m: str, ap: str) -> str:
+    return f"{int(h)}:{int(m):02d} {ap.upper()}"
+
+
+def pretty_time(batch_time: str) -> str:
+    t = " ".join((batch_time or "").split())
+    m = re.findall(r"(\d{1,2})\s*[-:]\s*(\d{1,2})\s*[-:]?\s*(AM|PM)", t, re.I)
+    if len(m) < 2:
+        return t or "time not shown"
+    if "probable" in session_of(batch_time):                  # ICAI typed the start as PM by mistake
+        return f"{_clock(m[0][0], m[0][1], 'AM')} - {_clock(*m[1])} (ICAI shows '{t}')"
+    return f"{_clock(*m[0])} - {_clock(*m[1])}"
+
+
+def session_word(r: dict[str, str]) -> str:
+    s = r.get("session", "")
+    if s.startswith("MORNING"):
+        return "Morning (probably)" if "probable" in s else "Morning"
+    return {"AFTERNOON": "Afternoon", "EVENING": "Evening"}.get(s.split(" ")[0], "Time unclear")
+
+
+def course_short(course: str) -> str:
+    return "Orientation" if "orientation" in course.casefold() else course
+
+
+def batch_id(r: dict[str, str]) -> str:
+    return re.sub(r"^Physical\s+", "", r["batch_no"])
+
+
+def batch_card(r: dict[str, str]) -> str:
+    return (f"💺 Seats: {seats_line(r['seats'])}\n"
+            f"📅 {pretty_dates(r['from_date'], r['to_date'])}\n"
+            f"🕐 {session_word(r)}, {pretty_time(r['batch_time'])}\n"
+            f"📍 {r['pou']} · {course_short(r['course'])}\n"
+            f"🆔 {batch_id(r)}")
+
+
+NEXT_REGISTER = "👉 NEXT: Seats are available - register NOW. Tap this message to open the ICAI login."
+NEXT_FULL = "👉 NEXT: No seats right now. Nothing to do - you'll get an alert if seats open."
+NEXT_FILLING = "👉 NEXT: Seats are going - register soon if you want this batch. Tap this message to open the ICAI login."
+NEXT_CHECK = "👉 NEXT: Check the new details, then register if it still suits you. Tap this message to open the ICAI login."
+NEXT_GONE = "👉 NEXT: Probably full or closed. Nothing to do - you'll get an alert if it comes back."
+
+
+def next_for_seats(seats: Any) -> str:
+    return NEXT_FULL if seat_num(seats) == 0 else NEXT_REGISTER
 
 
 def visible(line: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
@@ -607,23 +681,24 @@ def visible(line: dict[str, Any], res: dict[str, Any]) -> dict[str, Any]:
 
 
 def line_summary(line: dict[str, Any], res: dict[str, Any] | None) -> str:
-    head = f"{line['region']} / {line['pou']} / {line['course']}"
+    head = f"📍 {line['pou']} · {course_short(line['course'])}"
     if line.get("window"):
-        head += f" (batches starting {line['window'][0]:%d-%b-%Y} to {line['window'][1]:%d-%b-%Y})"
-    if res is not None:
-        res = visible(line, res)
+        head += f"  (starting {line['window'][0].day} {line['window'][0]:%b} - {line['window'][1].day} {line['window'][1]:%b %Y})"
     if res is None or "error" in res:
-        return f"{head}: could not be read right now"
+        return f"{head}\n   ⚠️ could not be read right now"
+    res = visible(line, res)
     if not res["rows"]:
-        return f"{head}: no batches listed right now"
-    out = [f"{head}: {len(res['rows'])} batch(es)"]
+        if res.get("table_seen") is False:
+            return (f"{head}\n   ICAI shows no batch table right now (no open batch, or the page did not load"
+                    " - check the ICAI site if unsure)")
+        return f"{head}\n   No batches listed right now"
+    blocks = []
     for r in res["rows"]:
-        tag = ""
-        if line["target"] is not None:
-            tag = " | TARGET" if is_target(r, line["target"]) else f" | before {line['target']:%d-%b-%Y}"
-        out.append(f"  - {r['batch_no']} | {r['from_date']} to {r['to_date']} | "
-                   f"{short_session(r['session'])} | seats {r['seats']}{tag}")
-    return "\n".join(out)
+        star = "  ⭐ TARGET" if (line["target"] is not None and is_target(r, line["target"])) else ""
+        blocks.append(f"   🆔 {batch_id(r)}\n"
+                      f"   📅 {pretty_dates(r['from_date'], r['to_date'])}  ·  {session_word(r)}\n"
+                      f"   💺 Seats: {seats_line(r['seats'])}{star}")
+    return head + "\n" + "\n\n".join(blocks)
 
 
 # --------------------------------------------------------------------------- change detection
@@ -644,48 +719,68 @@ def process_line(line: dict[str, Any], res: dict[str, Any], ls: dict[str, Any]) 
         prio = "urgent" if target else "high"
         label = "TARGET " if (target and has_target) else ""
         if prev is None:
+            if seat_num(r["seats"]) == 0:
+                prio = "high"                          # full batch: worth knowing, not worth an alarm
             if baseline and not (target and has_target):
                 pass                                   # first sight of this line: just learn the batches
             else:
-                notify(f"NEW {label}BATCH - {pou} - {short_session(r['session'])}",
-                       "NEW BATCH LISTED\n\n" + fmt_batch(r), topics,
+                notify(f"NEW {label}BATCH - {pou} - {session_word(r).split(' ')[0]} - {seats_title(r['seats'])}",
+                       batch_card(r) + "\n\n" + next_for_seats(r["seats"]), topics,
                        priority=prio, tags="rotating_light,new" if target else "new")
                 alerts += 1
         else:
             changes = [(name, prev.get(f), r.get(f)) for f, name in TRACKED_FIELDS
                        if str(prev.get(f)) != str(r.get(f))]
             if changes:
-                detail = "\n".join(f"{name}: {old} -> {new}" for name, old, new in changes)
                 seat_change = any(n == "Seats" for n, _, _ in changes)
-                low = False
-                if seat_change:
-                    try:
-                        low = int(r["seats"]) <= LOW_SEATS
-                    except ValueError:
-                        pass
-                head = ("SEATS FILLING FAST" if low else "SEATS CHANGED") if seat_change else "DETAILS CHANGED"
-                notify(f"{head} - {pou} {label}".strip() + f" - {r['batch_no'][-12:]}",
-                       f"{head}\n{detail}\n\n" + fmt_batch(r), topics,
-                       priority="urgent" if (target or low) else "high", tags="bell")
+                old_n, new_n = seat_num(prev.get("seats")), seat_num(r["seats"])
+                lines_changed = []
+                for name, old, new in changes:
+                    if name == "Seats":
+                        lines_changed.append(f"💺 Seats: {old} → {new}")
+                    elif name in ("From date", "To date"):
+                        lines_changed.append(f"📅 {name}: {old} → {new}")
+                    elif name == "Batch time":
+                        lines_changed.append(f"🕐 Time: {old} → {new}")
+                    else:
+                        lines_changed.append(f"✏️ {name}: {old} → {new}")
+                if seat_change and old_n == 0 and (new_n or 0) > 0:
+                    head, nxt, p = "SEATS OPEN", NEXT_REGISTER, "urgent"
+                    title_tail = f"{new_n} seats now"
+                elif seat_change and new_n == 0:
+                    head, nxt, p = "SEATS CHANGED", NEXT_FULL, "high"
+                    title_tail = "now FULL"
+                elif seat_change:
+                    low = new_n is not None and new_n <= LOW_SEATS
+                    head = "SEATS FILLING FAST" if low else "SEATS CHANGED"
+                    nxt = NEXT_FILLING if (low or (new_n is not None and old_n is not None and new_n < old_n)) else NEXT_REGISTER
+                    p = "urgent" if (target or low) else "high"
+                    title_tail = f"{old_n} to {new_n} seats"
+                else:
+                    head, nxt, p, title_tail = "DETAILS CHANGED", NEXT_CHECK, prio, "dates/time changed"
+                notify(f"{head} - {pou}{' - TARGET' if label else ''} - {title_tail}",
+                       "WHAT CHANGED\n" + "\n".join(lines_changed) + "\n\nNOW\n" + batch_card(r) + "\n\n" + nxt,
+                       topics, priority=p, tags="bell")
                 alerts += 1
         seen[key] = r
 
     if baseline and not has_target:
         notify(f"NOW WATCHING - {pou}",
-               "You will get an alert here when a batch is added, its seats change, or it is removed.\n\n"
-               + line_summary(line, res), topics, priority="default", tags="eyes")
+               "👀 You're all set. You'll get an alert when a batch is added, seats open or fill up, "
+               "or a batch is removed.\n\nRIGHT NOW\n" + line_summary(line, res), topics,
+               priority="default", tags="eyes")
         alerts += 1
 
     if res["valid"]:                                   # only trust "missing" on a valid result
         for key in [k for k in seen if k not in current]:
             missing[key] = missing.get(key, 0) + 1
-            if missing[key] >= REMOVAL_CONFIRMATIONS:
+            need = REMOVAL_CONFIRMATIONS + (0 if res.get("table_seen", True) else 1)   # be extra sure when ICAI showed no table
+            if missing[key] >= need:
                 old = seen.pop(key)
                 missing.pop(key, None)
-                notify(f"BATCH GONE (full/closed?) - {pou} - {old['batch_no'][-12:]}",
-                       "BATCH NO LONGER LISTED - seats may be full or registration closed.\n\n"
-                       + fmt_batch(old), topics,
-                       priority="urgent" if is_target(old, tdate) else "high", tags="x")
+                notify(f"BATCH GONE (full/closed?) - {pou}",
+                       "This batch is no longer listed on the ICAI page.\n\n" + batch_card(old) + "\n\n" + NEXT_GONE,
+                       topics, priority="urgent" if is_target(old, tdate) else "high", tags="x")
                 alerts += 1
     ls["initialized"] = True
     return alerts
@@ -707,12 +802,14 @@ def send_daily(lines: list[dict[str, Any]], results: dict[str, Any], state: dict
                 continue
             by_topic.setdefault(t, []).append(ln)
     today = now_ist().strftime("%Y-%m-%d")
+    every = f"{CHECK_INTERVAL_SEC / 60:g} min"
     for topic, tl in by_topic.items():
         if not only_me and not daily_due(state["daily"].get(topic, "")):
             continue
         body = "\n\n".join(line_summary(ln, results.get(combo_key(ln["region"], ln["pou"], ln["course"]))) for ln in tl)
         if notify(f"ICAI watcher OK - {why}",
-                  f"Still watching, checking about every {CHECK_INTERVAL_SEC:.0f}s.\n\n{body}",
+                  f"✅ Still watching - checking about every {every}.\n\n{body}\n\n"
+                  "👉 NEXT: Nothing to do. You'll get an alert only when something changes.",
                   [topic], priority="default", tags="white_check_mark"):
             state["daily"][topic] = today
 
@@ -746,7 +843,9 @@ def main() -> int:
                 state["wl_errors_sig"] = sig
                 if wl_errors:
                     notify("ICAI watcher: watchlist problem",
-                           "These lines in watchlist.txt were skipped:\n" + "\n".join(wl_errors),
+                           "⚠️ Some lines in watchlist.txt were skipped:\n"
+                           + "\n".join("• " + e for e in wl_errors)
+                           + "\n\n👉 NEXT: Fix them in GitHub (open watchlist.txt, tap the pencil icon, save).",
                            ["me"], priority="default", tags="warning")
             if not lines:
                 raise WatcherError("watchlist.txt has no valid lines.")
@@ -766,7 +865,8 @@ def main() -> int:
                 raise WatcherError(next(iter(results.values()))["error"] if results else "nothing to check")
             ok_checks += 1
             if state.get("failing"):
-                notify("ICAI watcher recovered", "The ICAI page can be read again. Monitoring continues.",
+                notify("ICAI watcher recovered", "✅ The ICAI page can be read again.\n\n"
+                       "👉 NEXT: Nothing to do - watching continues.",
                        ["me"], priority="default", tags="white_check_mark")
                 state["failing"] = False
 
@@ -778,7 +878,10 @@ def main() -> int:
                     last = state["combo_fail"].get(key + "|" + ",".join(ln["topics"]), 0)
                     if time.time() - last > FAILURE_ALERT_GAP_SEC:
                         notify("ICAI watcher: one entry could not be read",
-                               f"{ln['region']} / {ln['pou']} / {ln['course']}\n{res['error']}",
+                               f"⚠️ One watchlist line could not be read.\n\n"
+                               f"📍 {ln['region']} / {ln['pou']} / {ln['course']}\n"
+                               f"Reason: {res['error'][:300]}\n\n"
+                               "👉 NEXT: Check the spelling of this line in watchlist.txt. Other lines are unaffected.",
                                ["me"], priority="default", tags="warning")
                         state["combo_fail"][key + "|" + ",".join(ln["topics"])] = time.time()
                     continue
@@ -802,8 +905,11 @@ def main() -> int:
             state["failing"] = True
             gap = time.time() - state["last_failure_alert"]
             if gap > FAILURE_ALERT_GAP_SEC or (EVENT_NAME == "workflow_dispatch" and not CHAINED_RUN and first):
-                notify("ICAI watcher: check failed", f"{exc}\n\nCheck manually: {URL}", ["me"],
-                       priority="default", tags="warning", click=URL)
+                notify("ICAI watcher: check failed",
+                       f"⚠️ The ICAI page could not be read.\n\nReason: {str(exc)[:250]}\n\n"
+                       "👉 NEXT: Check the ICAI site yourself (tap this message). "
+                       "The watcher keeps trying and will tell you when it works again.",
+                       ["me"], priority="default", tags="warning", click=URL)
                 state["last_failure_alert"] = time.time()
         except Exception as exc:                          # unexpected bug: keep the loop alive
             log(f"UNEXPECTED ERROR: {type(exc).__name__}: {exc}\n{traceback.format_exc()}")
