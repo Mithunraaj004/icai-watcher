@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -63,6 +64,7 @@ CHECK_INTERVAL_SEC = float(os.environ.get("CHECK_INTERVAL_SEC", "60") or 60)
 HEARTBEAT_HOUR_IST = 9                    # daily "still alive" message, sent once a day after this hour (IST)
 FAILURE_ALERT_GAP_SEC = 3 * 3600          # do not spam if ICAI is down
 REMOVAL_CONFIRMATIONS = 2                 # a batch must be missing this many checks in a row
+MAX_PARALLEL = max(1, int(os.environ.get("MAX_PARALLEL", "3") or 3))   # browsers working at the same time
 WAIT_SCALE = float(os.environ.get("WAIT_SCALE", "1") or 1)   # testing only: shortens page waits
 WATCHDOG_SEC = 300                        # kill the run if one check hangs this long
 
@@ -219,7 +221,7 @@ def short_session(s: str) -> str:
 # --------------------------------------------------------------------------- state
 def load_state() -> dict[str, Any]:
     fresh: dict[str, Any] = {"v": 4, "lines": {}, "daily": {}, "last_failure_alert": 0, "failing": False,
-                             "combo_fail": {}, "wl_errors_sig": ""}
+                             "combo_fail": {}, "wl_errors_sig": "", "no_table": {}}
     try:
         d = json.loads(STATE_FILE.read_text(encoding="utf-8"))
         if isinstance(d, dict) and d.get("v") == 4 and isinstance(d.get("lines"), dict):
@@ -398,22 +400,24 @@ def pou_matches(cell: str, pou: str) -> bool:
     return bool(a) and (a == b or a in b or b in a)
 
 
-def fetch_pou(page, region: str, pou: str, course: str) -> dict[str, Any]:
-    """Return {'rows': [...], 'valid': bool} for one region / centre / course."""
+def fetch_pou(page, region: str, pou: str, course: str, quiet: bool = False) -> dict[str, Any]:
+    """Return {'rows': [...], 'valid': bool} for one region / centre / course.
+    quiet=True is used for entries that showed no table on the last checks: fewer, shorter retries."""
     open_page(page)
     table_seen = False
-    for attempt in (1, 2, 3):
+    waits = (8, 6) if quiet else (15, 10, 15)
+    for attempt in range(1, len(waits) + 1):
         if attempt == 3:
             open_page(page)                            # last try: start again from a freshly loaded page
         apply_filters(page, region, pou, course)
         click_get_list(page)
-        table_seen = wait_for_table(page, (25, 15, 20)[attempt - 1] * WAIT_SCALE)
+        table_seen = wait_for_table(page, waits[attempt - 1] * WAIT_SCALE)
         if table_seen:
             break
         log(f"{pou}: result table not visible after attempt {attempt}; retrying.")
     if not table_seen:
         snippet = " ".join(body_text(page).split())[:300]
-        log(f"{pou}: ICAI page text after 3 tries: {snippet!r}")
+        log(f"{pou}: ICAI page text after {len(waits)} tries: {snippet!r}")
     raw = read_rows(page)
 
     rows: dict[str, dict[str, str]] = {}
@@ -450,8 +454,9 @@ def combo_key(region: str, pou: str, course: str) -> str:
     return f"{norm(region)}|{norm(pou)}|{norm(course)}"
 
 
-def fetch_all(combos: list[tuple[str, str, str]], kick=lambda: None) -> dict[str, dict[str, Any]]:
-    """One browser, one visit per distinct region/centre/course. A problem with one entry
+def _fetch_chunk(combos: list[tuple[str, str, str]], kick=lambda: None,
+                 quiet: frozenset[str] = frozenset()) -> dict[str, dict[str, Any]]:
+    """One browser handles its share of the entries, one page visit each. A problem with one entry
     (for example a misspelt centre) is recorded for that entry only and never blocks the others."""
     out: dict[str, dict[str, Any]] = {}
     with sync_playwright() as pw:
@@ -474,7 +479,7 @@ def fetch_all(combos: list[tuple[str, str, str]], kick=lambda: None) -> dict[str
                 kick()
                 key = combo_key(region, pou, course)
                 try:
-                    out[key] = fetch_pou(page, region, pou, course)
+                    out[key] = fetch_pou(page, region, pou, course, quiet=key in quiet)
                 except WatcherError as exc:
                     dump_debug(page, f"failure_{pou}")
                     out[key] = {"error": str(exc)}
@@ -486,6 +491,26 @@ def fetch_all(combos: list[tuple[str, str, str]], kick=lambda: None) -> dict[str
                 browser.close()
             except Exception:
                 pass
+    return out
+
+
+def fetch_all(combos: list[tuple[str, str, str]], kick=lambda: None,
+              quiet: frozenset[str] = frozenset()) -> dict[str, dict[str, Any]]:
+    """Visit every distinct region/centre/course. Up to MAX_PARALLEL browsers work side by side,
+    so a long watchlist does not make each full check slower in proportion."""
+    workers = max(1, min(MAX_PARALLEL, len(combos)))
+    if workers == 1:
+        return _fetch_chunk(combos, kick, quiet)
+    chunks = [combos[i::workers] for i in range(workers)]       # the first entries start straight away
+    out: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futures = [(ex.submit(_fetch_chunk, c, kick, quiet), c) for c in chunks if c]
+        for fut, chunk in futures:
+            try:
+                out.update(fut.result())
+            except Exception as exc:
+                for region, pou, course in chunk:
+                    out[combo_key(region, pou, course)] = {"error": f"{type(exc).__name__}: {exc}"}
     return out
 
 
@@ -859,7 +884,15 @@ def main() -> int:
             if first:
                 log(f"Watchlist ({src}): {len(lines)} line(s), {len(combos)} distinct page visit(s) per check")
 
-            results = fetch_all(combos, watchdog.kick)
+            quiet = frozenset(k for k, n in state["no_table"].items() if n >= 2)
+            results = fetch_all(combos, watchdog.kick, quiet)
+            for k, v in results.items():                 # remember which entries keep showing no table
+                if "error" in v:
+                    continue
+                if v.get("table_seen"):
+                    state["no_table"].pop(k, None)
+                else:
+                    state["no_table"][k] = state["no_table"].get(k, 0) + 1
             good = {k: v for k, v in results.items() if "error" not in v}
             if not good:
                 raise WatcherError(next(iter(results.values()))["error"] if results else "nothing to check")
